@@ -17,8 +17,32 @@
 import express from 'express';
 import fs from 'fs';
 import path from 'path';
+import { logger } from '../utils/logger';
 
 export const reportsRouter = express.Router();
+
+/**
+ * Matches only completed migration report JSON files, excluding hidden
+ * `.checkpoint-*.json` files and `diagnostic-troubleshoot-*.json` bundles.
+ */
+function isMigrationReportFile(fileName: string): boolean {
+  return fileName.startsWith('migration-report-') && fileName.endsWith('.json');
+}
+
+/**
+ * Resolves a valid timestamp for a migration report, falling back to file mtime
+ * so historical run listings never emit "Invalid Date".
+ */
+function resolveReportDate(parsed: any, filePath: string): Date {
+  const candidates = [parsed?.startTime, parsed?.endTime, parsed?.timestamp];
+  for (const candidate of candidates) {
+    if (candidate) {
+      const d = new Date(candidate);
+      if (!Number.isNaN(d.getTime())) return d;
+    }
+  }
+  return fs.statSync(filePath).mtime;
+}
 
 // Reports List Endpoint
 reportsRouter.get('/reports', async (_req, res) => {
@@ -28,13 +52,15 @@ reportsRouter.get('/reports', async (_req, res) => {
       return res.status(200).json({ reports: [] });
     }
 
-    const files = fs.readdirSync(reportsDir).filter(f => f.endsWith('.json'));
+    const files = fs.readdirSync(reportsDir).filter(isMigrationReportFile);
     const reports: any[] = [];
 
     for (const f of files) {
+      const fullPath = path.join(reportsDir, f);
       try {
-        const raw = fs.readFileSync(path.join(reportsDir, f), 'utf-8');
+        const raw = fs.readFileSync(fullPath, 'utf-8');
         const parsed = JSON.parse(raw);
+        const reportDate = resolveReportDate(parsed, fullPath);
 
         let totalArtifacts = parsed.summary?.totalMigratedArtifacts || parsed.summary?.totalDiscoveredArtifacts || 0;
         let totalSessions = parsed.summary?.totalMigratedSessions || parsed.summary?.totalDiscoveredSessions || 0;
@@ -55,7 +81,9 @@ reportsRouter.get('/reports', async (_req, res) => {
 
         reports.push({
           id: parsed.id || parsed.migrationId,
-          timestamp: new Date(parsed.startTime).toLocaleString(),
+          timestamp: reportDate.toLocaleString(),
+          timestampIso: reportDate.toISOString(),
+          _sortTimeMs: reportDate.getTime(),
           mode: (parsed.options?.dryRun || parsed.dryRun) ? 'DRY_RUN' : 'LIVE',
           migratedAgents: parsed.summary?.totalMigratedAgents || 0,
           migratedNotebooks: parsed.summary?.totalMigratedNotebooks || 0,
@@ -66,13 +94,14 @@ reportsRouter.get('/reports', async (_req, res) => {
           durationMs: parsed.durationMs || 0,
           fileName: f
         });
-      } catch (err) {
-        // Skip invalid JSON
+      } catch (err: any) {
+        logger.warn(`Skipping unreadable migration report "${f}": ${err?.message || err}`);
       }
     }
 
-    reports.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
-    return res.status(200).json({ reports });
+    reports.sort((a, b) => b._sortTimeMs - a._sortTimeMs);
+    const sanitizedReports = reports.map(({ _sortTimeMs, ...rest }) => rest);
+    return res.status(200).json({ reports: sanitizedReports });
   } catch (err: any) {
     return res.status(500).json({ error: 'FailedToListReports', message: err.message });
   }
@@ -83,7 +112,13 @@ reportsRouter.get('/reports/:id', async (req, res) => {
   try {
     const reportsDir = path.join(process.cwd(), 'reports');
     const { id } = req.params;
-    const files = fs.readdirSync(reportsDir).filter(f => f.includes(id) && f.endsWith('.json'));
+    if (!id || !/^[a-zA-Z0-9._-]+$/.test(id)) {
+      return res.status(400).json({ error: 'InvalidReportId', message: 'Invalid report ID format.' });
+    }
+    if (!fs.existsSync(reportsDir)) {
+      return res.status(404).json({ error: 'ReportNotFound', message: `Report ID ${id} not found.` });
+    }
+    const files = fs.readdirSync(reportsDir).filter(f => isMigrationReportFile(f) && f.includes(id));
 
     if (files.length === 0) {
       return res.status(404).json({ error: 'ReportNotFound', message: `Report ID ${id} not found.` });

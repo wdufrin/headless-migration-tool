@@ -43,6 +43,8 @@ config.*.json
 reports/
 user_handover_reports/
 exports/
+.migration-state.json
+.stitch/
 .tmp*
 
 # Logs & System

@@ -1599,37 +1599,56 @@ wizardRouter.post('/wizard/test-wif', async (req, res) => {
           logger.debug(`Authorization failure body was not JSON (${parseErr.message}); using raw text.`);
         }
 
+        const troubleshooterMatch = errMsg.match(/https:\/\/console\.cloud\.google\.com\/iam-admin\/troubleshooter[^\s"']+/);
+        const troubleshooterUrl = troubleshooterMatch ? troubleshooterMatch[0].replace(/[.,;]+$/, '') : undefined;
+        const cleanErrMsg = errMsg
+          .replace(/\s*Remediate access with this troubleshooter URL[\s\S]*$/i, '')
+          .trim();
+
+        const poolMatch = audience.match(/locations\/([^/]+)\/workforcePools\/([^/]+)/);
+        const poolPrincipalSet = poolMatch
+          ? `principalSet://iam.googleapis.com/locations/${poolMatch[1]}/workforcePools/${poolMatch[2]}/*`
+          : undefined;
+        const recommendedMember = poolPrincipalSet || principalString;
+
         const remediation: string[] = [];
+        const fixCommands: string[] = [];
         if (subjectCheck.verdict === 'MISMATCH') {
           remediation.push(
-            'SUBJECT MAPPING MISMATCH -- adding IAM bindings for the principal below will NOT fix this:'
+            'Subject mapping mismatch — adding IAM bindings will not fix this until attribute mappings align.'
           );
           remediation.push(subjectCheck.summary);
         } else {
           if (subjectCheck.verdict === 'UNKNOWN') {
             remediation.push(`Note: subject mapping was not verified. ${subjectCheck.summary}`);
           }
-          remediation.push(`1. Ensure "${audience.split('/providers/')[1] || 'migration-dwd-provider'}" maps google.subject (and google.groups if using IdP group IAM bindings) identically to your GE App's production provider.`);
-          remediation.push(`2. Grant Discovery Engine User (discoveryengine.notebooks.list) & Service Usage Consumer on project "${testProject}":`);
           remediation.push(
-            `gcloud projects add-iam-policy-binding ${testProject} --role="roles/discoveryengine.user" --member="${principalString}"`
+            `Verify "${targetUser}" uses the exact email/UPN domain from your IdP (e.g., Entra/Okta domain, not Google Workspace) and grant Discovery Engine access to your Workforce Pool on "${testProject}".`
           );
-          remediation.push(
-            `gcloud projects add-iam-policy-binding ${testProject} --role="roles/serviceusage.serviceUsageConsumer" --member="${principalString}"`
+          fixCommands.push(
+            `gcloud projects add-iam-policy-binding ${testProject} \\\n  --role="roles/discoveryengine.user" \\\n  --member="${recommendedMember}"`
+          );
+          fixCommands.push(
+            `gcloud projects add-iam-policy-binding ${testProject} \\\n  --role="roles/serviceusage.serviceUsageConsumer" \\\n  --member="${recommendedMember}"`
           );
         }
 
         const statusCode = gcpRes?.status || 500;
         if (saImpersonationStatus.attempted && saImpersonationStatus.success) {
           remediation.push(
-            `NOTE: Service Account impersonation (${saEmail}) succeeded, but Service Accounts CANNOT read or write user-scoped NotebookLM notebooks. The direct workforce user token (${principalString}) failed notebooks:listRecentlyViewed with HTTP ${statusCode}.`
+            `Service Account impersonation (${saEmail}) succeeded, but Service Accounts cannot access user-scoped NotebookLM notebooks. The direct workforce user token returned HTTP ${statusCode}.`
           );
         }
 
         return res.status(200).json({
           success: false,
           error: subjectCheck.verdict === 'MISMATCH' ? 'WorkforceSubjectMappingMismatch' : 'WorkforcePrincipalNotAuthorized',
-          message: `STS token was minted for workforce user "${targetUser}"${saImpersonationStatus.success ? ` (and SA "${saEmail}" impersonation succeeded)` : ''}, BEFORE migration can work: direct user call to Discovery Engine (discoveryengine.notebooks.list) in project "${testProject}" FAILED (${statusCode}): ${errMsg}`,
+          message: `WiF STS token minted for "${targetUser}", but Discovery Engine denied access (HTTP ${statusCode}): ${cleanErrMsg}`,
+          stsTokenMinted: true,
+          httpStatus: statusCode,
+          troubleshooterUrl,
+          poolPrincipalSet,
+          fixCommands,
           audience,
           tokenUrl,
           isWorkforcePool: isWorkforce,
