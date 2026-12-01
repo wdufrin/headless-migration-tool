@@ -248,10 +248,41 @@ export class SessionMigrator {
   }
 
   private sessionCache = new Map<string, Promise<ChatSession>>();
+  private targetSessionsCache = new Map<string, Promise<ChatSession[]>>();
+
+  public clearCaches(): void {
+    this.sessionCache.clear();
+    this.targetSessionsCache.clear();
+  }
+
+  private getTargetSessionsCacheKey(userEmail?: string): string {
+    const target = this.config.target;
+    return `${target.projectId}::${target.appLocation || 'global'}::${target.appId}::${(userEmail || '__default__').toLowerCase()}`;
+  }
+
+  private async getCachedTargetSessions(userEmail?: string): Promise<ChatSession[]> {
+    const key = this.getTargetSessionsCacheKey(userEmail);
+    const cached = this.targetSessionsCache.get(key);
+    if (cached) return cached;
+
+    const fetchPromise = this.listTargetSessions(userEmail);
+    this.targetSessionsCache.set(key, fetchPromise);
+    try {
+      return await fetchPromise;
+    } catch (err) {
+      this.targetSessionsCache.delete(key);
+      throw err;
+    }
+  }
 
   private async getAuthToken(userEmail?: string): Promise<string> {
-    const email = userEmail || process.env.ADMIN_EMAIL || process.env.DEFAULT_USER_EMAIL || '';
-    return this.auth.getAccessToken(email);
+    const normalizedEmail = (userEmail || '').trim();
+    // Fail closed when multi-user DWD impersonation is configured and no explicit subject email was provided,
+    // rather than silently falling back to an ambient ADMIN_EMAIL env var.
+    if (!normalizedEmail && this.auth.hasDwdConfigured()) {
+      throw new Error('SessionMigrator: refusing to fall back to ambient ADMIN_EMAIL when DWD impersonation is configured without an explicit userEmail.');
+    }
+    return this.auth.getAccessToken(normalizedEmail);
   }
 
   private parseResourceContext(resourceName: string, fallbackEnv: { projectId: string; appLocation?: string }) {
@@ -266,7 +297,8 @@ export class SessionMigrator {
 
   public async getSession(sessionName: string, userEmail?: string): Promise<ChatSession> {
     const cleanSessionName = validateSessionResourceName(sessionName);
-    const cached = this.sessionCache.get(cleanSessionName);
+    const cacheKey = `${(userEmail || '__default__').toLowerCase()}::${cleanSessionName}`;
+    const cached = this.sessionCache.get(cacheKey);
     if (cached) return cached;
 
     const fetchPromise = (async () => {
@@ -290,11 +322,11 @@ export class SessionMigrator {
       return await response.json() as ChatSession;
     })();
 
-    this.sessionCache.set(cleanSessionName, fetchPromise);
+    this.sessionCache.set(cacheKey, fetchPromise);
     try {
       return await fetchPromise;
     } catch (err) {
-      this.sessionCache.delete(cleanSessionName);
+      this.sessionCache.delete(cacheKey);
       throw err;
     }
   }
@@ -703,7 +735,9 @@ export class SessionMigrator {
   ): string {
     if (!ansData) return '';
 
-    // 1. Check if diagnosticInfo.plannerSteps has full streamed chunks (Multi-Agent EAP responses)
+    // 1. Collect diagnosticInfo.plannerSteps (Multi-Agent EAP responses), without returning early
+    // so citations, executableCode, codeExecutionResult, inlineData, and file refs in `replies` are preserved.
+    let plannerCombined = '';
     const plannerSteps = ansData.diagnosticInfo?.plannerSteps || [];
     if (Array.isArray(plannerSteps) && plannerSteps.length > 0) {
       const chunks: string[] = [];
@@ -720,10 +754,7 @@ export class SessionMigrator {
           }
         }
       }
-      const combined = chunks.join('').trim();
-      if (combined.length > 20) {
-        return combined;
-      }
+      plannerCombined = chunks.join('').trim();
     }
 
     // 2. Check replies array (AssistantGroundedContent: text, thought, executableCode, codeExecutionResult, inlineData, file, citations)
@@ -813,9 +844,26 @@ export class SessionMigrator {
         replyTexts.push(citationBlock);
       }
 
-      if (replyTexts.length > 0) {
-        return replyTexts.filter(Boolean).join('\n\n');
+      const mergedParts = replyTexts.filter(Boolean);
+      if (plannerCombined.length > 20) {
+        const joinedReplies = mergedParts.join('\n\n');
+        if (!joinedReplies) {
+          return plannerCombined;
+        }
+        // Prepend plannerCombined only if it adds text not already present in replies
+        if (!joinedReplies.includes(plannerCombined)) {
+          return [plannerCombined, ...mergedParts].join('\n\n');
+        }
+        return joinedReplies;
       }
+
+      if (mergedParts.length > 0) {
+        return mergedParts.join('\n\n');
+      }
+    }
+
+    if (plannerCombined.length > 20) {
+      return plannerCombined;
     }
 
     if (ansData.answerText) return ansData.answerText;
@@ -958,7 +1006,11 @@ export class SessionMigrator {
               }
               if (!seenSessionIds.has(sid)) {
                 seenSessionIds.add(sid);
-                if (email && (!s.userPseudoId || !s.userPseudoId.includes('@'))) {
+                // Only populate `userPseudoId` with `email` when it is genuinely empty, or when EUC impersonation
+                // returned a Web-UI numeric session ID as `userPseudoId`. Never overwrite a non-numeric opaque
+                // `userPseudoId` on non-ACL engines, which could belong to a different principal.
+                const isNumericWebUiPseudo = isEucImpersonated && /^\d+$/.test(existingPseudo);
+                if (email && (!existingPseudo || isNumericWebUiPseudo)) {
                   s.userPseudoId = email;
                 }
                 allSessions.push(s);
@@ -980,6 +1032,17 @@ export class SessionMigrator {
         logger.warn(`Could not list sessions for user ${email || 'all'}: ${err.message}`);
       }
     }
+
+    // Sort oldest-first so that creating sessions sequentially in the target engine
+    // preserves chronological sidebar order (newest session created last -> top of sidebar).
+    allSessions.sort((a, b) => {
+      const tA = Date.parse(a.startTime || a.endTime || '');
+      const tB = Date.parse(b.startTime || b.endTime || '');
+      if (Number.isNaN(tA) && Number.isNaN(tB)) return 0;
+      if (Number.isNaN(tA)) return -1;
+      if (Number.isNaN(tB)) return 1;
+      return tA - tB;
+    });
 
     return allSessions;
   }
@@ -1178,8 +1241,12 @@ export class SessionMigrator {
 
       if (qText) {
         const last = pairedTurns[pairedTurns.length - 1];
-        if (last && last.queryText === qText) {
-          if (ansText && (!last.answerText || last.answerText.startsWith('> 📋 **Archived Dialogue Record**'))) {
+        const lastNeedsAnswer =
+          last && (!last.answerText || last.answerText.startsWith('> 📋 **Archived Dialogue Record**'));
+        // Only coalesce into `last` when it is a split-record duplicate waiting for its answer;
+        // preserve distinct consecutive identical user prompts (e.g., "continue", "yes") that each have answers.
+        if (last && last.queryText === qText && lastNeedsAnswer) {
+          if (ansText) {
             last.answerText = ansText;
           }
           if (!last.structuredParts && structuredParts) {
@@ -1291,9 +1358,9 @@ export class SessionMigrator {
       ? `${sessionsEndpoint}?sessionId=${encodeURIComponent(srcSessionId)}`
       : sessionsEndpoint;
 
-    // Probe target engine to avoid duplicate session creation on retry
+    // Probe target engine (cached once per user per run) to avoid duplicate session creation on retry
     try {
-      const existingSessions = await this.listTargetSessions(targetUserEmail);
+      const existingSessions = await this.getCachedTargetSessions(targetUserEmail);
       const match = existingSessions.find(s => {
         if (s.labels?.includes(`source-session-id:${srcSessionId}`)) {
           return true;
@@ -1351,6 +1418,19 @@ export class SessionMigrator {
     }
 
     const created = await response.json() as ChatSession;
+
+    // Keep cached target sessions list in sync so subsequent sessions in this run see the newly created session
+    const targetCacheKey = this.getTargetSessionsCacheKey(targetUserEmail);
+    const cachedTargetPromise = this.targetSessionsCache.get(targetCacheKey);
+    if (cachedTargetPromise) {
+      cachedTargetPromise
+        .then(list => {
+          list.push(created);
+        })
+        .catch((cacheErr: any) => {
+          logger.debug(`Target sessions cache update skipped after earlier list failure: ${cacheErr?.message || cacheErr}`);
+        });
+    }
 
     // Migrate binary session files (both source context/generated files and inline generated media blobs)
     const migratedFileIds: Record<string, string> = {};

@@ -156,9 +156,29 @@ export function isSameSource(a: NotebookSource, b: NotebookSource): boolean {
 
 export class NotebookMigrator {
   private client: DiscoveryEngineClient;
+  private targetNotebooksCache = new Map<string, Promise<Notebook[]>>();
 
   constructor(client: DiscoveryEngineClient) {
     this.client = client;
+  }
+
+  private getTargetNotebooksCacheKey(targetEnv: EnvironmentConfig, userOwner?: string): string {
+    return `${targetEnv.projectId}::${targetEnv.appLocation || 'global'}::${(userOwner || '__admin__').toLowerCase()}`;
+  }
+
+  private async getCachedTargetNotebooks(targetEnv: EnvironmentConfig, userOwner?: string): Promise<Notebook[]> {
+    const key = this.getTargetNotebooksCacheKey(targetEnv, userOwner);
+    const cached = this.targetNotebooksCache.get(key);
+    if (cached) return cached;
+
+    const fetchPromise = this.client.listNotebooks(targetEnv, userOwner);
+    this.targetNotebooksCache.set(key, fetchPromise);
+    try {
+      return await fetchPromise;
+    } catch (err) {
+      this.targetNotebooksCache.delete(key);
+      throw err;
+    }
   }
 
   /**
@@ -1646,7 +1666,7 @@ export class NotebookMigrator {
         let createdNotebook: Notebook | undefined;
         let notebookAlreadyExisted = false;
         try {
-          const targetNotebooks = await this.client.listNotebooks(targetEnv, userOwner);
+          const targetNotebooks = await this.getCachedTargetNotebooks(targetEnv, userOwner);
           createdNotebook = targetNotebooks.find(n => (n.title || n.displayName) === notebookPayload.title);
           if (createdNotebook) {
             notebookAlreadyExisted = true;
@@ -1659,6 +1679,18 @@ export class NotebookMigrator {
         if (!createdNotebook) {
           createdNotebook = await this.client.createNotebook(targetEnv, notebookPayload, userOwner);
           logger.info(`Created target Notebook "${result.displayName}" with new ID "${createdNotebook.name.split('/').pop()}" (Owner: ${userOwner || 'admin'})`);
+          const nbCacheKey = this.getTargetNotebooksCacheKey(targetEnv, userOwner);
+          const cachedNbPromise = this.targetNotebooksCache.get(nbCacheKey);
+          if (cachedNbPromise) {
+            const newlyCreated = createdNotebook;
+            cachedNbPromise
+              .then(list => {
+                list.push(newlyCreated);
+              })
+              .catch((cacheErr: any) => {
+                logger.debug(`Target notebooks cache update skipped after earlier list failure: ${cacheErr?.message || cacheErr}`);
+              });
+          }
         }
 
         const newNotebookId = createdNotebook.name.split('/').pop() || '';

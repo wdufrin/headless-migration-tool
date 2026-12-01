@@ -36,6 +36,7 @@ describe('SessionMigrator Engine (Fix 2.5)', () => {
   // ./sa-dwd-key.json happened to be present, and it performed a live token mint
   // against oauth2.googleapis.com. Stub the boundary explicitly.
   afterEach(() => {
+    migrator.clearCaches();
     vi.restoreAllMocks();
   });
 

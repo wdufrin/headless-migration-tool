@@ -52,6 +52,8 @@ export interface SendEmailOptions {
   singleEmailMode?: boolean;
   zipAttachments?: boolean;
   optimizeMedia?: boolean;
+  /** Internal optimization: skip redundant full-report bundle generation when caller already generated bundles upfront. */
+  skipBundleGeneration?: boolean;
   smtpConfig?: {
     host?: string;
     port?: number;
@@ -438,12 +440,36 @@ ${sourcesAuditSection}
             ? `<span style="background-color: #7f1d1d; color: #fca5a5; font-size: 11px; font-weight: 600; padding: 3px 8px; border-radius: 6px; margin-left: 6px;">⚠️ ${failedCount} Failed</span>` 
             : '';
 
-          let hiddenSourcesHtml = '';
+          const escapeHtml = (val: string) =>
+            String(val || '')
+              .replace(/&/g, '&amp;')
+              .replace(/</g, '&lt;')
+              .replace(/>/g, '&gt;')
+              .replace(/"/g, '&quot;');
+
+          let sourcesSectionHtml = '';
           if (sources.length > 0) {
-            hiddenSourcesHtml = `
-              <div style="display: none; max-height: 0px; overflow: hidden; font-size: 0px; line-height: 0px; mso-hide: all; opacity: 0;">
-                View Restored Source Documents (${sources.length})
-                ${sources.map((s: any) => s.title).join(', ')}
+            const failedSources = sources.filter(
+              (s: any) => s && (s.status === 'failed' || s.restored === false || s.requiresReupload === true)
+            );
+            const restoredSources = sources.filter(
+              (s: any) => !s || (s.status !== 'failed' && s.restored !== false && s.requiresReupload !== true)
+            );
+            const failedListHtml = failedSources.length > 0
+              ? `
+                <div style="margin-top: 8px; padding: 8px 10px; background-color: #450a0a; border: 1px solid #991b1b; border-radius: 6px;">
+                  <div style="font-size: 12px; font-weight: 700; color: #fca5a5; margin-bottom: 4px;">⚠️ Action Required — Sources to Re-Upload Manually (${failedSources.length}):</div>
+                  <ul style="margin: 0; padding-left: 18px; font-size: 12px; color: #fecaca; line-height: 1.5;">
+                    ${failedSources.map((s: any) => `<li>${escapeHtml(s.title || s.name || 'Untitled source')}${s.reason ? ` — <span style="color: #fca5a5;">${escapeHtml(s.reason)}</span>` : ''}</li>`).join('')}
+                  </ul>
+                </div>
+              `
+              : '';
+            sourcesSectionHtml = `
+              <div style="margin-top: 10px; padding: 10px 12px; background-color: #0f172a; border: 1px solid #334155; border-radius: 8px;">
+                <div style="font-size: 12px; font-weight: 600; color: #94a3b8; margin-bottom: 4px;">View Restored Source Documents (${sources.length})</div>
+                ${restoredSources.length > 0 ? `<div style="font-size: 12px; color: #cbd5e1; line-height: 1.5;">${restoredSources.map((s: any) => escapeHtml(s.title || s.name || 'Untitled source')).join(', ')}</div>` : ''}
+                ${failedListHtml}
               </div>
             `;
           }
@@ -480,7 +506,7 @@ ${sourcesAuditSection}
                   </span>
                 </label>
               </div>
-              ${hiddenSourcesHtml}
+              ${sourcesSectionHtml}
             </div>
           `;
         }).join('')
@@ -1320,8 +1346,10 @@ ${data.memories.length > 0 ? `
 
     const authService = options.authService || new GcpAuthService();
 
-    // Ensure user bundle exists on disk with live artifact enrichment
-    await this.generateAllUserBundles(report, { authService });
+    // Ensure user bundle exists on disk with live artifact enrichment (skipped when bulk caller already generated upfront)
+    if (!options.skipBundleGeneration) {
+      await this.generateAllUserBundles(report, { authService });
+    }
 
     const recipient = options.overrideRecipientEmail || options.userEmail;
     const fromAddress = options.senderEmail || process.env.SENDER_EMAIL || process.env.ADMIN_EMAIL || 'admin@example.com';
@@ -1941,6 +1969,7 @@ ${data.memories.length > 0 ? `
           singleEmailMode: options.singleEmailMode,
           zipAttachments: options.zipAttachments,
           optimizeMedia: options.optimizeMedia,
+          skipBundleGeneration: true,
           authService: options.authService,
           smtpConfig: options.smtpConfig
         }, report);
