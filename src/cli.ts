@@ -17,7 +17,7 @@
 
 import fs from 'fs';
 import { Command } from 'commander';
-import { loadConfigFile, loadConfigFromEnv } from './config/loader.js';
+import { loadConfigFile, loadConfigFromEnv, buildAuthServiceOptions } from './config/loader.js';
 import { MigrationConfigSchema } from './config/configSchema.js';
 import { MigrationRunner } from './engines/migrationRunner.js';
 import { GcpAuthService } from './services/gcpAuth.js';
@@ -157,10 +157,12 @@ program
 
       const validatedConfig = MigrationConfigSchema.parse(baseConfig);
 
-      const authService = new GcpAuthService({
-        staticToken: options.token,
-        serviceAccountKeyPath: options.serviceAccountKey || process.env.SERVICE_ACCOUNT_KEY_PATH
-      });
+      const authService = new GcpAuthService(
+        buildAuthServiceOptions(validatedConfig, {
+          token: options.token,
+          serviceAccountKey: options.serviceAccountKey
+        })
+      );
 
       const runner = new MigrationRunner({
         authService,

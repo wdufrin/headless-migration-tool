@@ -275,14 +275,59 @@ export class SessionMigrator {
     }
   }
 
-  private async getAuthToken(userEmail?: string): Promise<string> {
+  private resolvePreferredMode(
+    userEmail: string,
+    side: 'source' | 'target',
+    projectId?: string
+  ): 'DWD' | 'WIF' | undefined {
+    let desired: 'DWD' | 'WIF' | undefined;
+    const idp = side === 'source'
+      ? this.config.idpMapping?.sourceIdp
+      : this.config.idpMapping?.targetIdp;
+
+    if (idp && /WIF|ENTRA|OKTA|PING|THIRD_PARTY|EXTERNAL/i.test(idp)) {
+      desired = 'WIF';
+    } else if (idp && /GOOGLE|GSUITE|WORKSPACE/i.test(idp)) {
+      desired = 'DWD';
+    } else {
+      const env = (side === 'source' ? this.config.source : this.config.target) as any;
+      if (env?.isExternalIdp === true) {
+        desired = 'WIF';
+      } else if (env?.isExternalIdp === false) {
+        desired = 'DWD';
+      } else if (
+        projectId &&
+        typeof this.auth.getServiceAccountProjectId === 'function' &&
+        projectId === this.auth.getServiceAccountProjectId()
+      ) {
+        desired = 'DWD';
+      }
+    }
+
+    if (!desired) return undefined;
+    if (typeof this.auth.getImpersonationMechanismStatus !== 'function') {
+      return undefined;
+    }
+    const status = this.auth.getImpersonationMechanismStatus(userEmail, desired);
+    return status.available ? desired : undefined;
+  }
+
+  private async getAuthToken(
+    userEmail?: string,
+    side?: 'source' | 'target',
+    projectId?: string
+  ): Promise<string> {
     const normalizedEmail = (userEmail || '').trim();
     // Fail closed when multi-user DWD impersonation is configured and no explicit subject email was provided,
     // rather than silently falling back to an ambient ADMIN_EMAIL env var.
     if (!normalizedEmail && this.auth.hasDwdConfigured()) {
       throw new Error('SessionMigrator: refusing to fall back to ambient ADMIN_EMAIL when DWD impersonation is configured without an explicit userEmail.');
     }
-    return this.auth.getAccessToken(normalizedEmail);
+    const preferredMode =
+      normalizedEmail && side ? this.resolvePreferredMode(normalizedEmail, side, projectId) : undefined;
+    return preferredMode
+      ? this.auth.getAccessToken(normalizedEmail, undefined, preferredMode)
+      : this.auth.getAccessToken(normalizedEmail);
   }
 
   private parseResourceContext(resourceName: string, fallbackEnv: { projectId: string; appLocation?: string }) {
@@ -302,8 +347,9 @@ export class SessionMigrator {
     if (cached) return cached;
 
     const fetchPromise = (async () => {
-      const token = await this.getAuthToken(userEmail);
       const { projectId, baseUrl } = this.parseResourceContext(cleanSessionName, this.config.source);
+      const side = projectId === this.config.target.projectId ? 'target' : 'source';
+      const token = await this.getAuthToken(userEmail, side, projectId);
       const url = `${baseUrl}/v1alpha/${cleanSessionName}?includeAnswerDetails=true`;
 
       const response = await fetch(url, {
@@ -358,8 +404,9 @@ export class SessionMigrator {
     }
 
     // 2. Direct fetch fallback
-    const token = await this.getAuthToken(userEmail);
     const { projectId, baseUrl } = this.parseResourceContext(resourceName, this.config.source);
+    const side = projectId === this.config.target.projectId ? 'target' : 'source';
+    const token = await this.getAuthToken(userEmail, side, projectId);
     const url = `${baseUrl}/v1alpha/${resourceName}`;
 
     const response = await fetch(url, {
@@ -385,8 +432,9 @@ export class SessionMigrator {
    */
   public async listSessionFiles(sessionName: string, userEmail?: string): Promise<SessionFileMetadata[]> {
     const cleanSessionName = validateSessionResourceName(sessionName);
-    const token = await this.getAuthToken(userEmail);
     const { projectId, baseUrl } = this.parseResourceContext(cleanSessionName, this.config.source);
+    const side = projectId === this.config.target.projectId ? 'target' : 'source';
+    const token = await this.getAuthToken(userEmail, side, projectId);
     const files: SessionFileMetadata[] = [];
     let pageToken = '';
 
@@ -453,8 +501,9 @@ export class SessionMigrator {
   ): Promise<Buffer> {
     const cleanSessionName = validateSessionResourceName(sessionName);
     const cleanFileId = validateSessionFileId(fileId);
-    const token = await this.getAuthToken(userEmail);
     const { projectId, baseUrl } = this.parseResourceContext(cleanSessionName, this.config.source);
+    const side = projectId === this.config.target.projectId ? 'target' : 'source';
+    const token = await this.getAuthToken(userEmail, side, projectId);
     const url = `${baseUrl}/download/v1alpha/${cleanSessionName}:downloadFile?fileId=${encodeURIComponent(cleanFileId)}&alt=media`;
 
     const response = await fetch(url, {
@@ -496,8 +545,8 @@ export class SessionMigrator {
       throw new Error(`Cannot upload empty session file "${safeFileName}" to "${cleanSessionName}".`);
     }
 
-    const token = await this.getAuthToken(userEmail);
     const { projectId, baseUrl } = this.parseResourceContext(cleanSessionName, this.config.target);
+    const token = await this.getAuthToken(userEmail, 'target', projectId);
 
     if (data.length <= MAX_INLINE_CONTEXT_FILE_BYTES) {
       const addUrl = `${baseUrl}/v1alpha/${cleanSessionName}:addContextFile`;
@@ -942,7 +991,7 @@ export class SessionMigrator {
 
     for (const email of scanList) {
       try {
-        const token = await this.getAuthToken(email);
+        const token = await this.getAuthToken(email, 'source', env.projectId);
         // Per `ListSessionsHandler` (`VERTEX_AI_MANAGED`) and `CreateSessionHandler` in Discovery Engine:
         // when calling `ListSessions` with an end-user OAuth token (DWD or WiF), Spanner already scopes results
         // strictly to that user's `owner_id`, whereas Web-UI sessions often default `user_pseudo_id` to the numeric
@@ -1049,7 +1098,7 @@ export class SessionMigrator {
 
   public async listTargetSessions(userEmail?: string): Promise<ChatSession[]> {
     const env = this.config.target;
-    const token = await this.getAuthToken(userEmail);
+    const token = await this.getAuthToken(userEmail, 'target', env.projectId);
     const baseUrl = getSafeDiscoveryEngineUrl(env.appLocation);
     const allSessions: ChatSession[] = [];
     let pageToken = '';
@@ -1118,19 +1167,24 @@ export class SessionMigrator {
     }
 
     const targetUserEmail = targetUserId.includes('@') ? targetUserId : undefined;
-    const token = await this.getAuthToken(targetUserEmail);
+    const token = await this.getAuthToken(targetUserEmail, 'target', target.projectId);
 
-    // If session has turns with answer references but lacks detailed answers, hydrate session once
+    // Hydrate sessions whose turns lack detailed and plain-text answers (web-app streamAssist chats omit assistAnswer in sessions.list)
     let currentSession = session;
     const srcUserEmail = currentSession.userPseudoId?.replace(/^user:/i, '').includes('@')
       ? currentSession.userPseudoId.replace(/^user:/i, '').trim()
       : undefined;
     const needsSessionHydration = currentSession.turns?.some(
-      t => !((t as any).detailedAssistAnswer || (t as any).detailedAnswer) && (t.assistAnswer || (t.answer && t.answer.startsWith('projects/')))
+      t =>
+        !((t as any).detailedAssistAnswer || (t as any).detailedAnswer) &&
+        !(typeof t.answer === 'string' && t.answer.trim().length > 0 && !t.answer.startsWith('projects/'))
     );
     if (needsSessionHydration && currentSession.name) {
       try {
-        currentSession = await this.getSession(currentSession.name, srcUserEmail);
+        const hydrated = await this.getSession(currentSession.name, srcUserEmail);
+        if (hydrated && Array.isArray(hydrated.turns) && hydrated.turns.length > 0) {
+          currentSession = hydrated;
+        }
       } catch (e: any) {
         logger.debug(`Could not hydrate full session ${currentSession.name}: ${e.message}`);
       }
@@ -1274,13 +1328,12 @@ export class SessionMigrator {
       }
     }
 
-    // Only after ALL raw turns are processed, apply fallback to any turns that STILL lack an answer
-    for (const p of pairedTurns) {
-      if (!p.answerText) {
-        const timeStr = currentSession.startTime || new Date().toISOString();
-        const srcProj = this.config.source?.projectId || 'source-workspace';
-        p.answerText = `> 📋 **Archived Dialogue Record**\n> * **Source Project**: \`${srcProj}\`\n> * **Recorded Query**: \`${p.queryText}\`\n> * **Timestamp**: \`${timeStr}\`\n> * **Status**: Executed in source workspace. Restored for historical auditing and reference.`;
-      }
+    // Preserve user queries without writing placeholder answer text when no answer is readable
+    const missingAnswerCount = pairedTurns.filter(p => !p.answerText).length;
+    if (missingAnswerCount > 0) {
+      logger.warn(
+        `Session "${displayName}" has ${missingAnswerCount} turn(s) with no readable answer; preserving user queries without placeholder answer text.`
+      );
     }
 
     const hydratedTurns: any[] = [];

@@ -1331,6 +1331,203 @@ describe('SessionMigrator Customer Chat Upgrades & Adversarial Security', () => 
       global.fetch = originalFetch;
     }
   });
+
+  it('routes WIF for source reads and DWD for target writes even when source and target share the same email', async () => {
+    const dualAuth = new GcpAuthService();
+    vi.spyOn(dualAuth, 'hasDwdConfigured').mockReturnValue(true);
+    vi.spyOn(dualAuth, 'getImpersonationMechanismStatus').mockReturnValue({ available: true, reason: 'configured' });
+    const tokenSpy = vi.spyOn(dualAuth, 'getAccessToken').mockImplementation(async (_email, _scopes, mode) => {
+      return mode === 'WIF' ? 'wif-token-dev03' : 'dwd-token-dev03';
+    });
+    vi.spyOn(dualAuth, 'getLastUsedImpersonationMode').mockReturnValue('WIF');
+
+    const migrator = new SessionMigrator(
+      buildConfig({
+        source: {
+          projectId: 'src-wif-proj',
+          appLocation: 'global',
+          collectionId: 'default_collection',
+          appId: 'ge-src-app'
+        },
+        target: {
+          projectId: 'tgt-ci-proj',
+          appLocation: 'global',
+          collectionId: 'default_collection',
+          appId: 'ge-tgt-app'
+        },
+        idpMapping: {
+          sourceIdp: 'ENTRA_ID_WIF',
+          targetIdp: 'GOOGLE_CLOUD_IDENTITY',
+          domainRules: []
+        },
+        identityMapping: {
+          'dev03@example.com': 'dev03@example.com'
+        },
+        options: {
+          dryRun: false,
+          concurrency: 1,
+          userFilter: ['dev03@example.com'],
+          migrateSessionFiles: false
+        }
+      }),
+      dualAuth
+    );
+
+    const seenAuthHeaders: Array<{ url: string; auth: string }> = [];
+    const originalFetch = global.fetch;
+    global.fetch = async (url, init) => {
+      const urlStr = url.toString();
+      const headers = (init?.headers || {}) as Record<string, string>;
+      seenAuthHeaders.push({ url: urlStr, auth: headers.Authorization || '' });
+      const method = (init?.method || 'GET').toUpperCase();
+
+      if (method === 'GET' && urlStr.includes('/projects/src-wif-proj/') && urlStr.includes('/sessions?')) {
+        return new Response(
+          JSON.stringify({
+            sessions: [
+              {
+                name: 'projects/src-wif-proj/locations/global/collections/default_collection/engines/ge-src-app/sessions/s1',
+                displayName: 'Same Email Chat',
+                userPseudoId: '123456',
+                turns: [{ query: { text: 'Hello from WIF' } }]
+              }
+            ]
+          }),
+          { status: 200 }
+        );
+      }
+      if (method === 'GET' && urlStr.includes('includeAnswerDetails=true')) {
+        return new Response(
+          JSON.stringify({
+            name: 'projects/src-wif-proj/locations/global/collections/default_collection/engines/ge-src-app/sessions/s1',
+            displayName: 'Same Email Chat',
+            userPseudoId: 'dev03@example.com',
+            turns: [
+              {
+                query: { text: 'Hello from WIF' },
+                detailedAssistAnswer: {
+                  replies: [{ groundedContent: { content: { text: 'Hydrated real answer' } } }]
+                }
+              }
+            ]
+          }),
+          { status: 200 }
+        );
+      }
+      if (method === 'GET' && urlStr.includes('/projects/tgt-ci-proj/')) {
+        return new Response(JSON.stringify({ sessions: [] }), { status: 200 });
+      }
+      if (method === 'POST' && urlStr.includes('/projects/tgt-ci-proj/')) {
+        return new Response(
+          JSON.stringify({
+            name: 'projects/tgt-ci-proj/locations/global/collections/default_collection/engines/ge-tgt-app/sessions/s1',
+            displayName: 'Same Email Chat'
+          }),
+          { status: 200 }
+        );
+      }
+      throw new Error(`Unexpected call: ${method} ${urlStr}`);
+    };
+
+    try {
+      const listed = await migrator.listSourceSessions();
+      expect(listed).toHaveLength(1);
+      await migrator.migrateSession(listed[0]);
+
+      const sourceCalls = seenAuthHeaders.filter(c => c.url.includes('src-wif-proj'));
+      const targetCalls = seenAuthHeaders.filter(c => c.url.includes('tgt-ci-proj'));
+      expect(sourceCalls.length).toBeGreaterThanOrEqual(2);
+      expect(targetCalls.length).toBeGreaterThanOrEqual(2);
+      for (const c of sourceCalls) expect(c.auth).toBe('Bearer wif-token-dev03');
+      for (const c of targetCalls) expect(c.auth).toBe('Bearer dwd-token-dev03');
+      expect(tokenSpy).toHaveBeenCalledWith('dev03@example.com', undefined, 'WIF');
+      expect(tokenSpy).toHaveBeenCalledWith('dev03@example.com', undefined, 'DWD');
+    } finally {
+      global.fetch = originalFetch;
+    }
+  });
+
+  it('hydrates web-app sessions whose list turns omit assistAnswer and never writes Archived Dialogue Record when unreadable', async () => {
+    vi.spyOn(dummyAuth, 'getAccessToken').mockResolvedValue('stub-token');
+    const migrator = new SessionMigrator(
+      buildConfig({
+        options: {
+          dryRun: false,
+          concurrency: 1,
+          migrateSessionFiles: false
+        }
+      }),
+      dummyAuth
+    );
+
+    const postedBodies: any[] = [];
+    const originalFetch = global.fetch;
+    global.fetch = async (url, init) => {
+      const urlStr = url.toString();
+      const method = (init?.method || 'GET').toUpperCase();
+      if (method === 'GET' && urlStr.includes('includeAnswerDetails=true') && urlStr.includes('/sessions/hydrated-1')) {
+        return new Response(
+          JSON.stringify({
+            name: 'projects/src-proj/locations/global/collections/default_collection/engines/src-app/sessions/hydrated-1',
+            displayName: 'Web App Chat',
+            userPseudoId: 'alice@example.com',
+            turns: [
+              {
+                query: { text: 'What is our policy?' },
+                detailedAssistAnswer: {
+                  replies: [{ groundedContent: { content: { text: 'Policy answer from hydration.' } } }]
+                }
+              }
+            ]
+          }),
+          { status: 200 }
+        );
+      }
+      if (method === 'GET' && urlStr.includes('includeAnswerDetails=true') && urlStr.includes('/sessions/unreadable-1')) {
+        return new Response(
+          JSON.stringify({
+            name: 'projects/src-proj/locations/global/collections/default_collection/engines/src-app/sessions/unreadable-1',
+            displayName: 'No Answer Chat',
+            userPseudoId: 'alice@example.com',
+            turns: [{ query: { text: 'Orphan prompt' } }]
+          }),
+          { status: 200 }
+        );
+      }
+      if (method === 'GET' && urlStr.includes('/sessions?pageSize=100')) {
+        return new Response(JSON.stringify({ sessions: [] }), { status: 200 });
+      }
+      if (method === 'POST') {
+        const body = JSON.parse(String(init?.body || '{}'));
+        postedBodies.push(body);
+        return new Response(JSON.stringify({ name: 'projects/tgt-proj/sessions/created', ...body }), { status: 200 });
+      }
+      throw new Error(`Unexpected call: ${method} ${urlStr}`);
+    };
+
+    try {
+      await migrator.migrateSession({
+        name: 'projects/src-proj/locations/global/collections/default_collection/engines/src-app/sessions/hydrated-1',
+        displayName: 'Web App Chat',
+        userPseudoId: 'alice@example.com',
+        turns: [{ query: { text: 'What is our policy?' } }]
+      });
+      await migrator.migrateSession({
+        name: 'projects/src-proj/locations/global/collections/default_collection/engines/src-app/sessions/unreadable-1',
+        displayName: 'No Answer Chat',
+        userPseudoId: 'alice@example.com',
+        turns: [{ query: { text: 'Orphan prompt' } }]
+      });
+
+      expect(postedBodies).toHaveLength(2);
+      expect(postedBodies[0].turns[0].query.text).toContain('Policy answer from hydration.');
+      expect(postedBodies[0].turns[0].query.text).not.toContain('Archived Dialogue Record');
+      expect(postedBodies[1].turns[0].query.text).toContain('Orphan prompt');
+      expect(postedBodies[1].turns[0].query.text).not.toContain('Archived Dialogue Record');
+    } finally {
+      global.fetch = originalFetch;
+    }
+  });
 });
 
 

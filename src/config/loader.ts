@@ -18,6 +18,22 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { MigrationConfigSchema, ValidatedMigrationConfig } from './configSchema.js';
 import { validateEnvironmentConfig } from '../security/validator.js';
+import type { TokenProviderOptions } from '../services/gcpAuth.js';
+
+export function buildAuthServiceOptions(
+  config: Partial<ValidatedMigrationConfig>,
+  cliOptions: { token?: string; serviceAccountKey?: string } = {}
+): TokenProviderOptions {
+  return {
+    staticToken: cliOptions.token,
+    authType: config.auth?.authType,
+    serviceAccountKeyPath:
+      cliOptions.serviceAccountKey ||
+      config.auth?.serviceAccountKeyPath ||
+      process.env.SERVICE_ACCOUNT_KEY_PATH,
+    wifConfigPath: config.auth?.wifConfigPath || process.env.WIF_CONFIG_PATH
+  };
+}
 
 export function loadConfigFile(filePath: string): ValidatedMigrationConfig {
   const resolvedPath = path.resolve(process.cwd(), filePath);
